@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
@@ -14,6 +14,7 @@ use anytls_rs::padding::SharedPadding;
 use anytls_rs::session::{AnyTlsStream, BoxedStream, OnNewStreamFn, Session};
 use anytls_rs::socksaddr::SocksAddr;
 use anytls_rs::tls::build_server_config;
+use anytls_rs::uot::{UotRequest, encode_uot_packet, read_uot_packet};
 use anytls_rs::util::sha256_password;
 
 #[derive(Parser, Debug)]
@@ -60,9 +61,7 @@ async fn handle_server_stream(mut stream: AnyTlsStream) {
 
     let dest_str = dest.to_connect_string();
     if dest_str.contains("udp-over-tcp.arpa") {
-        let msg = "udp-over-tcp is not enabled in TCP-only build";
-        let _ = stream.handshake_failure(msg).await;
-        stream.close().await;
+        proxy_outbound_uot(stream).await;
         return;
     }
 
@@ -86,6 +85,98 @@ async fn handle_server_stream(mut stream: AnyTlsStream) {
     }
 
     anytls_rs::inbound::relay_bidirectional(outbound, stream).await;
+}
+
+async fn resolve_udp_target(addr: &SocksAddr) -> Option<SocketAddr> {
+    match addr {
+        SocksAddr::Ip(sa) => Some(*sa),
+        SocksAddr::Domain(host, port) => {
+            let mut addrs = tokio::net::lookup_host((host.as_str(), *port)).await.ok()?;
+            // Prefer IPv4 to match our bound 0.0.0.0:0 UDP socket
+            let mut first = None;
+            for sa in &mut addrs {
+                if sa.is_ipv4() {
+                    return Some(sa);
+                }
+                if first.is_none() {
+                    first = Some(sa);
+                }
+            }
+            first
+        }
+    }
+}
+
+async fn proxy_outbound_uot(mut stream: AnyTlsStream) {
+    let request = match UotRequest::read_from(&mut stream).await {
+        Ok(r) => r,
+        Err(e) => {
+            debug!("proxyOutboundUoT ReadRequest: {e}");
+            stream.close().await;
+            return;
+        }
+    };
+
+    let udp = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(u) => Arc::new(u),
+        Err(e) => {
+            debug!("proxyOutboundUoT bind udp: {e}");
+            let _ = stream.handshake_failure(&e.to_string()).await;
+            stream.close().await;
+            return;
+        }
+    };
+
+    if let Err(e) = stream.handshake_success().await {
+        debug!("proxyOutboundUoT handshake_success: {e}");
+        stream.close().await;
+        return;
+    }
+
+    let (mut pr, pw) = stream.split_io();
+    let udp_send = udp.clone();
+    let udp_recv = udp;
+    let req_for_read = request.clone();
+
+    // UoT v2 stream -> outbound UDP
+    let t2u = async {
+        loop {
+            let (dest, payload) = match read_uot_packet(&mut pr, &req_for_read).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if let Some(target_sa) = resolve_udp_target(&dest).await {
+                let _ = udp_send.send_to(&payload, target_sa).await;
+            }
+        }
+    };
+
+    // outbound UDP -> UoT v2 stream
+    let u2t = async {
+        let mut buf = vec![0u8; 65535];
+        let mut wire = Vec::with_capacity(2048);
+        loop {
+            let (n, src_sa) = match udp_recv.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            wire.clear();
+            let src = SocksAddr::Ip(src_sa);
+            if encode_uot_packet(request.is_connect, &src, &buf[..n], &mut wire).is_err() {
+                continue;
+            }
+            if pw.write_chunk(&wire).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = t2u => {}
+        _ = u2t => {}
+    }
+
+    pw.close().await;
 }
 
 async fn handle_tls_connection(

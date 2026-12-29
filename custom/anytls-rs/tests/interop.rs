@@ -4,7 +4,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 struct ChildGuard(Child);
 
@@ -55,6 +55,83 @@ async fn start_echo_server() -> SocketAddr {
         }
     });
     addr
+}
+
+async fn start_udp_echo_server() -> SocketAddr {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let _ = udp.send_to(&buf[..n], peer).await;
+        }
+    });
+    addr
+}
+
+async fn socks5_udp_echo(proxy_addr: &str, target: SocketAddr, payloads: &[&[u8]]) {
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    // Greeting: VER=5, NMETHODS=1, NO_AUTH=0
+    tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut auth = [0u8; 2];
+    tcp.read_exact(&mut auth).await.unwrap();
+    assert_eq!(auth, [0x05, 0x00], "socks5 udp auth failed");
+
+    // Request: VER=5, CMD=3 (UDP ASSOCIATE), RSV=0, ATYP=1, 0.0.0.0:0
+    tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+
+    let mut head = [0u8; 4];
+    tcp.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[0], 0x05);
+    assert_eq!(head[1], 0x00, "socks5 udp associate failed: {:?}", head);
+
+    let relay_addr: SocketAddr = match head[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            tcp.read_exact(&mut ip).await.unwrap();
+            let port = tcp.read_u16().await.unwrap();
+            let ip = if ip == [0, 0, 0, 0] {
+                [127, 0, 0, 1]
+            } else {
+                ip
+            };
+            SocketAddr::from((ip, port))
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            tcp.read_exact(&mut ip).await.unwrap();
+            let port = tcp.read_u16().await.unwrap();
+            SocketAddr::from((ip, port))
+        }
+        other => panic!("unexpected socks5 udp bind atyp: {other}"),
+    };
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(v4) = target else {
+        panic!("expected ipv4 target");
+    };
+
+    let mut rx_buf = vec![0u8; 65535];
+    for payload in payloads {
+        let mut pkt = Vec::with_capacity(10 + payload.len());
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        pkt.extend_from_slice(&v4.ip().octets());
+        pkt.extend_from_slice(&v4.port().to_be_bytes());
+        pkt.extend_from_slice(payload);
+
+        udp.send_to(&pkt, relay_addr).await.unwrap();
+
+        let (n, _) = udp.recv_from(&mut rx_buf).await.unwrap();
+        assert!(n >= 10, "short socks5 udp reply: {n}");
+        assert_eq!(&rx_buf[0..4], &[0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(&rx_buf[4..8], &v4.ip().octets());
+        assert_eq!(&rx_buf[8..10], &v4.port().to_be_bytes());
+        assert_eq!(&rx_buf[10..n], *payload);
+    }
+
+    drop(tcp);
 }
 
 async fn socks5_echo(proxy_addr: &str, target: SocketAddr, payload: &[u8]) {
@@ -147,6 +224,7 @@ async fn run_pair_test(
     use_uri: bool,
 ) {
     let echo_addr = start_echo_server().await;
+    let udp_echo_addr = start_udp_echo_server().await;
     let server_port = free_port();
     let client_port = free_port();
     let server_addr = format!("127.0.0.1:{server_port}");
@@ -203,8 +281,23 @@ async fn run_pair_test(
     tokio::time::timeout(Duration::from_secs(10), http_connect_echo(&client_addr, echo_addr, b"hello-http-connect-stream-3"))
         .await
         .expect("step 3 timed out");
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    println!("[PASS] {label} (SOCKS5 + 16KB payload + session reuse + HTTP CONNECT)");
+    // 4. Fourth stream via SOCKS5 UDP ASSOCIATE + UoT v2 (reuses session!)
+    println!("[{label}] step 4: socks5 UDP (UoT v2) stream 4");
+    let udp_large: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        socks5_udp_echo(
+            &client_addr,
+            udp_echo_addr,
+            &[b"hello-udp-uot-v2-pkt1", udp_large.as_slice()],
+        ),
+    )
+    .await
+    .expect("step 4 (UDP) timed out");
+
+    println!("[PASS] {label} (SOCKS5 TCP + 16KB + HTTP CONNECT + SOCKS5 UDP UoT v2 + session reuse)");
 }
 
 #[tokio::test]

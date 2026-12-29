@@ -1,12 +1,15 @@
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error};
 
 use crate::session::Client;
 use crate::socksaddr::SocksAddr;
+use crate::uot::{UotRequest, encode_uot_packet, read_uot_packet};
 
 /// Bidirectional TCP <-> AnyTLS relay using a 32KB reusable read buffer and lock-free split halves.
 /// AnyTLS has no half-close frame, so when either side finishes we close the stream promptly
@@ -115,8 +118,12 @@ async fn handle_socks5(mut conn: TcpStream, client: Arc<Client>) -> io::Result<(
     let cmd = head[1];
     let dest = SocksAddr::read_from(&mut conn).await?;
 
+    if cmd == 0x03 {
+        return handle_socks5_udp_associate(conn, client, dest).await;
+    }
+
     if cmd != 0x01 {
-        // Only CONNECT (0x01) is supported in TCP mode
+        // Only CONNECT (0x01) and UDP ASSOCIATE (0x03) are supported
         let _ = conn
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
@@ -142,6 +149,146 @@ async fn handle_socks5(mut conn: TcpStream, client: Arc<Client>) -> io::Result<(
         .await?;
 
     relay_bidirectional(conn, proxy_stream).await;
+    Ok(())
+}
+
+/// Parse an RFC 1928 SOCKS5 UDP datagram: RSV(2) + FRAG(1) + ATYP + DST.ADDR + DST.PORT + DATA.
+async fn parse_socks5_udp_packet(pkt: &[u8]) -> io::Result<Option<(SocksAddr, &[u8])>> {
+    if pkt.len() < 4 {
+        return Ok(None);
+    }
+    if pkt[0] != 0x00 || pkt[1] != 0x00 || pkt[2] != 0x00 {
+        // Ignore invalid RSV or fragmented UDP datagrams (FRAG != 0)
+        return Ok(None);
+    }
+    let mut cursor = io::Cursor::new(&pkt[3..]);
+    let dest = SocksAddr::read_from(&mut cursor).await?;
+    let header_end = 3 + cursor.position() as usize;
+    Ok(Some((dest, &pkt[header_end..])))
+}
+
+/// Encode an RFC 1928 SOCKS5 UDP datagram header + payload.
+fn encode_socks5_udp_packet(src: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let addr_bytes = src.to_bytes()?;
+    let mut out = Vec::with_capacity(3 + addr_bytes.len() + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2) + FRAG(0)
+    out.extend_from_slice(&addr_bytes);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+async fn handle_socks5_udp_associate(
+    mut tcp_conn: TcpStream,
+    client: Arc<Client>,
+    req_dest: SocksAddr,
+) -> io::Result<()> {
+    // Bind local UDP relay socket on the same IP as the accepted TCP connection
+    let bind_ip = tcp_conn.local_addr()?.ip();
+    let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let udp_local = udp.local_addr()?;
+
+    // Open AnyTLS stream to sing-box UoT v2 magic address
+    let mut proxy_stream = match create_proxy(&client, &UotRequest::magic_destination_v2()).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!("CreateProxy(UoT v2): {e}");
+            let _ = tcp_conn
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err(e);
+        }
+    };
+
+    // Write UoT v2 request header immediately so server completes handshake & sends cmdSYNACK promptly
+    let uot_req = UotRequest {
+        is_connect: false,
+        destination: req_dest,
+    };
+    let req_bytes = uot_req.encode()?;
+    if let Err(e) = proxy_stream.write_all(&req_bytes).await {
+        proxy_stream.close().await;
+        let _ = tcp_conn
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err(e);
+    }
+
+    // Send SOCKS5 UDP ASSOCIATE reply with the bound local UDP address
+    let bnd_bytes = SocksAddr::Ip(udp_local).to_bytes()?;
+    let mut reply = Vec::with_capacity(3 + bnd_bytes.len());
+    reply.extend_from_slice(&[0x05, 0x00, 0x00]);
+    reply.extend_from_slice(&bnd_bytes);
+    tcp_conn.write_all(&reply).await?;
+
+    let (mut pr, pw) = proxy_stream.split_io();
+    let client_udp_peer: Arc<AsyncMutex<Option<SocketAddr>>> = Arc::new(AsyncMutex::new(None));
+
+    let udp_recv = Arc::new(udp);
+    let udp_send = udp_recv.clone();
+    let peer_for_u2t = client_udp_peer.clone();
+    let peer_for_t2u = client_udp_peer.clone();
+
+    // Local UDP -> AnyTLS UoT v2 stream
+    let u2t = async {
+        let mut buf = vec![0u8; 65535];
+        let mut wire = Vec::with_capacity(2048);
+        loop {
+            let (n, src_addr) = match udp_recv.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            {
+                let mut guard = peer_for_u2t.lock().await;
+                *guard = Some(src_addr);
+            }
+            let Ok(Some((dest, payload))) = parse_socks5_udp_packet(&buf[..n]).await else {
+                continue;
+            };
+            wire.clear();
+            if encode_uot_packet(false, &dest, payload, &mut wire).is_err() {
+                continue;
+            }
+            if pw.write_chunk(&wire).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    // AnyTLS UoT v2 stream -> Local UDP
+    let t2u = async {
+        loop {
+            let (src_dest, payload) = match read_uot_packet(&mut pr, &uot_req).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let peer = *peer_for_t2u.lock().await;
+            let Some(client_peer) = peer else {
+                continue;
+            };
+            if let Ok(socks_pkt) = encode_socks5_udp_packet(&src_dest, &payload) {
+                let _ = udp_send.send_to(&socks_pkt, client_peer).await;
+            }
+        }
+    };
+
+    // RFC 1928: UDP association terminates when the controlling TCP connection closes
+    let tcp_watch = async {
+        let mut discard = [0u8; 64];
+        loop {
+            match tcp_conn.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = tcp_watch => {}
+        _ = u2t => {}
+        _ = t2u => {}
+    }
+
+    pw.close().await;
     Ok(())
 }
 

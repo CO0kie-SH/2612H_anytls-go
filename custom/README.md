@@ -1,6 +1,6 @@
 # 个人修改说明（custom）
 
-> **当前版本：`26.12.29A`**（版本号规则：`YY.MM.DD` + 当日迭代字母 `A/B/C...`）
+> **当前版本：`26.12.29B`**（版本号规则：`YY.MM.DD` + 当日迭代字母 `A/B/C...`）
 
 本目录用于集中存放我在 `anytls-go` 上的全部个人修改、实验代码与本地配置。
 **主项目框架保持原样不动**，以便随时无冲突地同步上游仓库更新。
@@ -13,9 +13,9 @@
 
 - [x] **AnyTLS 纯 Rust 完整复刻（`custom/anytls-rs/`）**
   - 完整实现协议 v2（认证 + `padding0`、7 字节帧头与全部 11 种控制/数据命令、动态分包与 `cmdWaste` 填充、`padding-md5` 动态更新、`SYNACK` + 3 秒卡死检测、空闲会话复用池 `BTreeMap`）
-  - 完整实现 `anytls-client`（CLI / `anytls://` URI、混合 SOCKS5 / HTTP & HTTPS CONNECT 入站、`TLS_KEY_LOG`、`LOG_LEVEL`）与 `anytls-server`（纯 Rust P-256 自签证书、`-padding-scheme` 加载、TCP 出站转发）
-  - **100% 纯 Rust 加密栈**（`tokio-rustls` + `rustls-rustcrypto` + `p256` + `rcgen`），无需 OpenSSL / C 编译器即可在 Windows 上直接交叉编译出 Windows `.exe` 与 Linux 静态 `musl` `.elf`
-  - **双向互通实测全部通过**：`Rust Client ↔ Go Server`、`Go Client ↔ Rust Server`、`Rust Client ↔ Rust Server`（覆盖 SOCKS5、HTTP CONNECT、16KB 载荷与会话复用池）
+  - 完整实现 `anytls-client`（CLI / `anytls://` URI、混合 SOCKS5 TCP+UDP / HTTP & HTTPS CONNECT 入站、`TLS_KEY_LOG`、`LOG_LEVEL`）与 `anytls-server`（纯 Rust P-256 自签证书、`-padding-scheme` 加载、TCP 出站与 sing-box UoT v2 UDP 出站转发）
+  - **100% 纯 Rust 加密栈**（默认 `pure-rust`，可选 `ring-crypto` 硬件加速），无需 OpenSSL / C 编译器即可在 Windows 上直接交叉编译出 Windows `.exe` 与 Linux 静态 `musl` `.elf`
+  - **双向互通实测全部通过**：`Rust Client ↔ Go Server`、`Go Client ↔ Rust Server`、`Rust Client ↔ Rust Server`（覆盖 SOCKS5 TCP、HTTP CONNECT、16KB 载荷、SOCKS5 UDP + UoT v2 与会话复用池）
 - [x] **Hello 最小验证示例（`custom/hello/`）**：Go 与 Rust 双语言最小示例
 - [x] **双平台发布产物（`custom/releases/`）**：包含原版 Go 与 Rust 版本的 Windows x86_64 `.exe` 及 Linux x86_64 `.elf`
 
@@ -82,4 +82,5 @@ cargo build --release --target x86_64-unknown-linux-musl --manifest-path custom/
 
 | 版本号 | 日期 | 变更内容 | 相关文件 |
 | :--- | :--- | :--- | :--- |
+| `26.12.29B` | 2026-12-29 | 补齐 SOCKS5 `UDP ASSOCIATE (0x03)` 与 sing-box **UDP-over-TCP v2（UoT v2）** 双向代理，通过 Go ↔ Rust 全套 TCP + UDP 互通测试并更新发布产物 | `custom/anytls-rs/src/uot.rs`, `custom/anytls-rs/src/inbound.rs`, `custom/anytls-rs/src/bin/anytls-server.rs`, `custom/anytls-rs/tests/interop.rs` |
 | `26.12.29A` | 2026-12-29 | 初始化 `custom/` 隔离目录与环境文档；完成 `anytls-rs` 纯 Rust 改造、Go ↔ Rust 双向互通测试、热路径优化（`opt-level=3` + 32KB 缓冲 + 无锁读写分离 + `ring-crypto` feature）及双平台 EXE/ELF 编译验证 | `custom/README.md`, `custom/ENV.md`, `custom/hello/`, `custom/anytls-rs/` |

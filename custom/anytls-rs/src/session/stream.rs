@@ -196,6 +196,49 @@ impl AnyTlsReader {
     }
 }
 
+impl AsyncRead for AnyTlsReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.read_buf.is_empty() {
+            let to_copy = buf.remaining().min(self.read_buf.len());
+            buf.put_slice(&self.read_buf[..to_copy]);
+            self.read_buf.advance(to_copy);
+            return Poll::Ready(Ok(()));
+        }
+        if self.eof {
+            return Poll::Ready(Ok(()));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(mut chunk))) => {
+                if chunk.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let to_copy = buf.remaining().min(chunk.len());
+                buf.put_slice(&chunk[..to_copy]);
+                chunk.advance(to_copy);
+                self.read_buf = chunk;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.eof = true;
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(e))
+                }
+            }
+            Poll::Ready(None) => {
+                self.eof = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 pub struct AnyTlsWriter {
     id: u32,
     session: Arc<Session>,
