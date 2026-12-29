@@ -1,0 +1,13 @@
+# 本地编译产物与临时文件
+/bin/
+target/
+*.exe
+*.elf
+*.out
+*.log
+
+# 本地敏感配置（如含真实密码、服务器地址的文件）
+configs/*.local
+configs/*.local.*
+*.key
+*.pem

@@ -1,0 +1,269 @@
+use std::io;
+use std::sync::Arc;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tracing::{debug, error};
+
+use crate::session::Client;
+use crate::socksaddr::SocksAddr;
+
+/// Bidirectional TCP <-> AnyTLS relay using a 32KB reusable read buffer and lock-free split halves.
+/// AnyTLS has no half-close frame, so when either side finishes we close the stream promptly
+/// (matching sing's bufio.CopyConn behavior and returning the session to the idle pool right away).
+pub async fn relay_bidirectional(local: TcpStream, proxy: crate::session::AnyTlsStream) {
+    let (mut lr, mut lw) = local.into_split();
+    let (mut pr, pw) = proxy.split_io();
+
+    let c2s = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match lr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if pw.write_chunk(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let s2c = async {
+        loop {
+            match pr.recv_chunk().await {
+                Ok(Some(chunk)) => {
+                    if lw.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let _ = lw.shutdown().await;
+    };
+
+    tokio::select! {
+        _ = c2s => {}
+        _ = s2c => {}
+    }
+
+    pw.close().await;
+}
+async fn create_proxy(
+    client: &Arc<Client>,
+    dest: &SocksAddr,
+) -> io::Result<crate::session::AnyTlsStream> {
+    let mut stream = client.create_stream().await?;
+    if let Err(e) = dest.write_to(&mut stream).await {
+        stream.close().await;
+        return Err(e);
+    }
+    Ok(stream)
+}
+
+/// Handle a local TCP proxy connection (auto-detects SOCKS5 vs HTTP/HTTPS CONNECT).
+pub async fn handle_tcp_inbound(conn: TcpStream, client: Arc<Client>) {
+    let mut peek = [0u8; 1];
+    match conn.peek(&mut peek).await {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+
+    let res = match peek[0] {
+        0x05 => handle_socks5(conn, client).await,
+        _ => handle_http(conn, client).await,
+    };
+
+    if let Err(e) = res {
+        debug!("inbound connection ended: {e}");
+    }
+}
+
+async fn handle_socks5(mut conn: TcpStream, client: Arc<Client>) -> io::Result<()> {
+    // Greeting: VER(1) NMETHODS(1) METHODS(NMETHODS)
+    let ver = conn.read_u8().await?;
+    if ver != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not socks5",
+        ));
+    }
+    let nmethods = conn.read_u8().await? as usize;
+    let mut methods = vec![0u8; nmethods];
+    conn.read_exact(&mut methods).await?;
+
+    // Reply: no authentication required (0x00)
+    if !methods.contains(&0x00) {
+        let _ = conn.write_all(&[0x05, 0xFF]).await;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no acceptable socks5 auth method",
+        ));
+    }
+    conn.write_all(&[0x05, 0x00]).await?;
+
+    // Request: VER(1) CMD(1) RSV(1) ATYP + DST.ADDR + DST.PORT
+    let mut head = [0u8; 3];
+    conn.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid socks5 request version",
+        ));
+    }
+    let cmd = head[1];
+    let dest = SocksAddr::read_from(&mut conn).await?;
+
+    if cmd != 0x01 {
+        // Only CONNECT (0x01) is supported in TCP mode
+        let _ = conn
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported socks5 command: 0x{cmd:02x}"),
+        ));
+    }
+
+    let proxy_stream = match create_proxy(&client, &dest).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!("CreateProxy({dest}): {e}");
+            let _ = conn
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err(e);
+        }
+    };
+
+    // Success reply (bound addr 0.0.0.0:0)
+    conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+
+    relay_bidirectional(conn, proxy_stream).await;
+    Ok(())
+}
+
+async fn handle_http(conn: TcpStream, client: Arc<Client>) -> io::Result<()> {
+    let mut reader = BufReader::new(conn);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = request_line.trim_end().split_whitespace().collect();
+    if parts.len() < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed HTTP request line",
+        ));
+    }
+    let method = parts[0];
+    let target = parts[1];
+    let version = parts[2];
+
+    // Read headers until blank line
+    let mut headers = Vec::new();
+    let mut host_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("host") {
+                host_header = Some(v.trim().to_string());
+            }
+            if k.eq_ignore_ascii_case("proxy-connection") {
+                continue;
+            }
+        }
+        headers.push(line);
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let dest = SocksAddr::parse_host_port(target)?;
+        let mut proxy_stream = match create_proxy(&client, &dest).await {
+            Ok(s) => s,
+            Err(e) => {
+                error!("CreateProxy({dest}): {e}");
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    .await;
+                return Err(e);
+            }
+        };
+
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+
+        // Drain any buffered bytes already read into BufReader before bidirectional copy
+        let leftover = reader.buffer().to_vec();
+        let raw_conn = reader.into_inner();
+        if !leftover.is_empty() {
+            proxy_stream.write_all(&leftover).await?;
+        }
+
+        relay_bidirectional(raw_conn, proxy_stream).await;
+        Ok(())
+    } else {
+        // Plain HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1)
+        let (dest, path) = if let Ok(parsed) = url::Url::parse(target) {
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing host in URL"))?;
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            let mut p = parsed.path().to_string();
+            if let Some(q) = parsed.query() {
+                p.push('?');
+                p.push_str(q);
+            }
+            (SocksAddr::parse_host_port(&format!("{host}:{port}"))?, p)
+        } else if let Some(host) = host_header {
+            let hp = if host.contains(':') {
+                host
+            } else {
+                format!("{host}:80")
+            };
+            (SocksAddr::parse_host_port(&hp)?, target.to_string())
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot determine HTTP proxy destination",
+            ));
+        };
+
+        let mut proxy_stream = match create_proxy(&client, &dest).await {
+            Ok(s) => s,
+            Err(e) => {
+                error!("CreateProxy({dest}): {e}");
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    .await;
+                return Err(e);
+            }
+        };
+
+        let mut req_buf = format!("{method} {path} {version}\r\n");
+        for h in headers {
+            req_buf.push_str(&h);
+        }
+        req_buf.push_str("\r\n");
+        proxy_stream.write_all(req_buf.as_bytes()).await?;
+
+        let leftover = reader.buffer().to_vec();
+        let raw_conn = reader.into_inner();
+        if !leftover.is_empty() {
+            proxy_stream.write_all(&leftover).await?;
+        }
+
+        relay_bidirectional(raw_conn, proxy_stream).await;
+        Ok(())
+    }
+}

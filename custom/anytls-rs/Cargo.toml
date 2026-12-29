@@ -1,0 +1,48 @@
+[package]
+name = "anytls-rs"
+version = "0.0.13"
+edition = "2024"
+description = "Rust implementation of the AnyTLS proxy protocol (wire-compatible with anytls-go)"
+
+[features]
+default = ["pure-rust"]
+# Pure-Rust crypto (zero C dependencies, cross-compiles to Linux musl ELF directly on Windows)
+pure-rust = ["dep:rustls-rustcrypto"]
+# Hardware-accelerated crypto via ring (AES-NI / PCLMULQDQ / AVX2 assembly)
+ring-crypto = ["rustls/ring", "tokio-rustls/ring"]
+
+[lib]
+name = "anytls_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anytls-client"
+path = "src/bin/anytls-client.rs"
+
+[[bin]]
+name = "anytls-server"
+path = "src/bin/anytls-server.rs"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+md-5 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
