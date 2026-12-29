@@ -1,23 +1,28 @@
 # 个人修改说明（custom）
 
-> **当前版本：`26.12.29B`**（版本号规则：`YY.MM.DD` + 当日迭代字母 `A/B/C...`）
+> **当前版本：`26.12.29C`**（版本号规则：`YY.MM.DD` + 当日迭代字母 `A/B/C...`）
 
-本目录用于集中存放我在 `anytls-go` 上的全部个人修改、实验代码与本地配置。
-**主项目框架保持原样不动**，以便随时无冲突地同步上游仓库更新。
+本目录用于集中存放我在 `anytls-go` 上的全部个人修改、Rust 重写工程、测试与本地配置。
+**主项目上游框架保持零改动**，随时可无冲突地同步上游仓库更新。
 
-- 本地开发环境与工具链说明请见：[ENV.md](./ENV.md)
+- 完整本地开发环境与全平台编译指南（Windows + WSL2）请见：[ENV.md](./ENV.md)
 
 ---
 
-## 1. 修改目标与成果
+## 1. 核心成果与功能对照（`anytls-rs` vs 原版 `anytls-go`）
 
-- [x] **AnyTLS 纯 Rust 完整复刻（`custom/anytls-rs/`）**
-  - 完整实现协议 v2（认证 + `padding0`、7 字节帧头与全部 11 种控制/数据命令、动态分包与 `cmdWaste` 填充、`padding-md5` 动态更新、`SYNACK` + 3 秒卡死检测、空闲会话复用池 `BTreeMap`）
-  - 完整实现 `anytls-client`（CLI / `anytls://` URI、混合 SOCKS5 TCP+UDP / HTTP & HTTPS CONNECT 入站、`TLS_KEY_LOG`、`LOG_LEVEL`）与 `anytls-server`（纯 Rust P-256 自签证书、`-padding-scheme` 加载、TCP 出站与 sing-box UoT v2 UDP 出站转发）
-  - **100% 纯 Rust 加密栈**（默认 `pure-rust`，可选 `ring-crypto` 硬件加速），无需 OpenSSL / C 编译器即可在 Windows 上直接交叉编译出 Windows `.exe` 与 Linux 静态 `musl` `.elf`
-  - **双向互通实测全部通过**：`Rust Client ↔ Go Server`、`Go Client ↔ Rust Server`、`Rust Client ↔ Rust Server`（覆盖 SOCKS5 TCP、HTTP CONNECT、16KB 载荷、SOCKS5 UDP + UoT v2 与会话复用池）
-- [x] **Hello 最小验证示例（`custom/hello/`）**：Go 与 Rust 双语言最小示例
-- [x] **双平台发布产物（`custom/releases/`）**：包含原版 Go 与 Rust 版本的 Windows x86_64 `.exe` 及 Linux x86_64 `.elf`
+`custom/anytls-rs/` 是 AnyTLS 协议的完整 Rust 实现，与原版 `anytls-go` **100% 线级双向互通**：
+
+| 功能模块 | 原版 `anytls-go` | 复刻版 `custom/anytls-rs` | 说明 |
+| :--- | :---: | :---: | :--- |
+| **AnyTLS 协议 v1/v2 核心**（SHA-256 认证、`padding0`、11 种帧命令、首包合并、v2 `SYNACK` + 3s 僵死断开） | ✅ | ✅ | 完全对齐；Rust 额外支持单次写入 >64KB 自动分帧 |
+| **动态 Padding 引擎**（默认策略 MD5、`c` CheckMark、`-padding-scheme`、`cmdUpdatePaddingScheme` 热更新） | ✅ | ✅ | 默认策略字节与 MD5 严格一致 |
+| **空闲会话复用池**（优先复用最新/清理最老、`-m`、`-dr`、30s 定时清理、`CLIENT_DEBUG_SESSION_POOL`） | ✅ | ✅ | 标准库 `BTreeMap` 实现 |
+| **混合入站：SOCKS5 TCP + `socks5h://` 远程 DNS + HTTP/HTTPS CONNECT** | ✅ | ✅ | 实测 `curl --proxy socks5h://` 全组合通过 |
+| **UDP 代理：SOCKS5 `UDP ASSOCIATE (0x03)` + sing-box UoT v2** | ✅ | ✅ | `sp.v2.udp-over-tcp.arpa`，已通过 Go ↔ Rust 双向 UDP 实测 |
+| **CLI 参数 & `anytls://` URI & `TLS_KEY_LOG` / `LOG_LEVEL`** | ✅ | ✅ | 兼容 Go 风格单横杠 `-sni` / `-dr` / `-padding-scheme` |
+| **双加密后端切换（Cargo features）** | 仅 Go `crypto/tls` | ✅ `pure-rust`（默认） / `ring-crypto` | `pure-rust` 零 C 依赖可 Windows 直编 Linux ELF；`ring-crypto` 硬件汇编加速 |
+| **SOCKS4 入站 / 服务端真实 `fallback` / 主动心跳** | SOCKS4 ✅；后两项占位 | 暂未实现 / 占位 | 与原版参考实现定位一致 |
 
 ---
 
@@ -25,50 +30,87 @@
 
 ```text
 custom/
-├── README.md        # 本说明（个人修改记录与目录规范）
-├── ENV.md           # 本地开发环境配置（Go / MinGW / Rust）
-├── .gitignore       # 仅作用于 custom/ 的忽略规则（不改动根目录 .gitignore）
-├── anytls-rs/       # AnyTLS 纯 Rust 实现（单 Cargo 工程：lib + client + server + 互通测试）
+├── README.md        # 本说明（版本、架构对照、使用说明、压测与 Changelog）
+├── ENV.md           # 本地开发环境与 Windows/WSL2 全平台编译手册
+├── .gitignore       # 仅作用于 custom/（忽略 /bin/、target/、*.exe、*.elf 及敏感配置）
+├── anytls-rs/       # AnyTLS Rust 工程（lib + anytls-client + anytls-server + 双向互通测试）
+│   ├── Cargo.toml
+│   ├── src/
+│   │   ├── lib.rs           # 模块导出与版本常量（anytls-rs/0.0.13）
+│   │   ├── util.rs          # StringMap、SHA-256、MD5
+│   │   ├── padding.rs       # 动态分包与填充引擎
+│   │   ├── socksaddr.rs     # RFC 1928 SocksAddr 编解码（IPv4/Domain/IPv6）
+│   │   ├── uot.rs           # sing-box UDP-over-TCP v2 编解码
+│   │   ├── tls.rs           # pure-rust / ring-crypto 双后端与 P-256 自签证书
+│   │   ├── inbound.rs       # 混合 SOCKS5（TCP+UDP）/ HTTP & HTTPS CONNECT 入站与 32KB 零分配转发
+│   │   ├── session/         # frame / stream（无锁 split_io） / session / client 会话池
+│   │   └── bin/             # anytls-client.rs 与 anytls-server.rs
+│   └── tests/interop.rs     # Rust↔Rust、Rust↔Go、Go↔Rust 全套 TCP+UDP 双向互通测试
 ├── hello/           # Go / Rust 最小 Hello 示例
-├── releases/        # 编译产物（go/ 与 rust/ 下分别存放 Windows EXE 与 Linux ELF）
+├── releases/        # 本地编译产物（默认不入 Git 库：go/ 与 rust/）
 ├── cmd/             # 自定义 Go 入口（预留）
 ├── pkg/             # 自定义 Go 扩展包（预留）
-└── configs/         # 本地配置、自定义 padding-scheme（*.local* 默认不入库）
+└── configs/         # 本地配置、自定义 padding-scheme（*.local* 不入库）
 ```
 
 ---
 
-## 3. Rust 版常用命令
+## 3. 发布产物选型与快速启动
+
+编译产物统一放在本地 `custom/releases/rust/`（已被 `custom/.gitignore` 忽略，不膨胀 Git 仓库）：
+
+| 产物 | 加密后端 | 链接方式 | 推荐用途 |
+| :--- | :--- | :--- | :--- |
+| `anytls-client-windows-amd64-ring.exe` / `server` | `ring` 汇编 | Windows PE | **Windows 首选**（吞吐最高 ~360 MB/s） |
+| `anytls-client-windows-amd64.exe` / `server` | 纯 Rust | Windows PE | Windows 纯 Rust 对照版（~300 MB/s） |
+| `anytls-server-linux-amd64-ring-musl.elf` / `client` | `ring` 汇编 | **musl 全静态** | **Linux VPS 首选**（最高性能 + 零 glibc 依赖，任意发行版直跑） |
+| `anytls-server-linux-amd64-ring-glibc.elf` / `client` | `ring` 汇编 | glibc 动态 | Ubuntu 24.04 等同级 glibc 系统 |
+| `anytls-server-linux-amd64.elf` / `client` | 纯 Rust | musl 全静态 | Windows 无需 WSL 直编的通用 Linux 版（~300 MB/s） |
+
+### 启动示例
+
+```bash
+# Linux 服务端（首次需赋予执行权限）
+chmod +x anytls-server-linux-amd64-ring-musl.elf
+./anytls-server-linux-amd64-ring-musl.elf -l 0.0.0.0:8443 -p your_password
+
+# Windows 客户端（支持常规参数或 anytls:// URI）
+.\anytls-client-windows-amd64-ring.exe -l 127.0.0.1:1080 -s 服务器IP:8443 -p your_password
+.\anytls-client-windows-amd64-ring.exe -l 127.0.0.1:1080 -s "anytls://your_password@服务器IP:8443?sni=example.com"
+
+# 测试 SOCKS5 远程 DNS（socks5h://）
+curl.exe --proxy socks5h://127.0.0.1:1080 https://ifconfig.me
+```
+
+支持环境变量：`LOG_LEVEL=debug`、`TLS_KEY_LOG=key.log`、`CLIENT_DEBUG_SESSION_POOL=1`、`CLIENT_DEBUG_PADDING_SCHEME=1`。
+
+---
+
+## 4. 性能与互通测试结果
+
+### 4.1 64 MiB 本机同台实测（`127.0.0.1` SOCKS5 → AnyTLS TLS 1.3）
+
+| 组合 | 冷建连延迟 | 复用延迟 | 下载吞吐 (S→C) | 上传吞吐 (C→S) | 相对原版 Go |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 原版 Go ↔ Go（基线） | 8.48 ms | 2.02 ms | 198.2 MB/s | 184.8 MB/s | 1.00× |
+| Rust 优化前（`opt-level="z"` + 8KB + `pure-rust`） | 11.03 ms | 1.65 ms | 75.5 MB/s | 75.8 MB/s | 0.39× |
+| **Rust 方案 A**（`opt-level=3` + 32KB 零分配 + `pure-rust`） | **6.03 ms** | 2.73 ms | **308.8 MB/s** | **280.1 MB/s** | **~1.54×** |
+| **Rust 方案 B**（`opt-level=3` + 32KB 零分配 + `ring`） | **4.92 ms** | **1.52 ms** | **357.4 MB/s** | **363.8 MB/s** | **~1.88×** |
+| Rust B Client ↔ Go Server | 8.69 ms | 1.75 ms | 217.8 MB/s | 317.4 MB/s | 互通正常 |
+| Go Client ↔ Rust B Server | 6.05 ms | 3.63 ms | 323.3 MB/s | 223.7 MB/s | 互通正常 |
+
+### 4.2 自动化测试命令
 
 ```powershell
-# 运行全部单元测试与 Go ↔ Rust 双向互通测试
+# 运行全部单元测试（4 项）与 Go ↔ Rust 双向 TCP+UDP 互通测试（3 组）
 cargo test --manifest-path custom/anytls-rs/Cargo.toml -- --nocapture --test-threads=1
-
-# 方案 A：默认纯 Rust 加密栈（零 C 依赖，Windows release）
-cargo build --release --manifest-path custom/anytls-rs/Cargo.toml
-
-# 方案 B：ring 硬件汇编加速（Windows 上需 MSVC，吞吐最高）
-cargo build --release --no-default-features --features ring-crypto --manifest-path custom/anytls-rs/Cargo.toml
-
-# 交叉编译 Linux x86_64 静态 musl ELF（Windows 原生直编，无需 WSL/Docker）
-$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "rust-lld"
-cargo build --release --target x86_64-unknown-linux-musl --manifest-path custom/anytls-rs/Cargo.toml
 ```
-
-### 性能对比实测（127.0.0.1，64 MiB，TLS 1.3 + SOCKS5 + AnyTLS）
-
-| 版本 | 冷建连延迟 | 复用延迟 | 下载吞吐 | 上传吞吐 |
-| :--- | :---: | :---: | :---: | :---: |
-| 原版 Go ↔ Go | 8.48 ms | 2.02 ms | 198.2 MB/s | 184.8 MB/s |
-| Rust 优化前（`opt-level="z"` + 8KB + `pure-rust`） | 11.03 ms | 1.65 ms | 75.5 MB/s | 75.8 MB/s |
-| **Rust 方案 A**（`opt-level=3` + 32KB 零分配热路径 + `pure-rust`） | **6.03 ms** | 2.73 ms | **308.8 MB/s** | **280.1 MB/s** |
-| **Rust 方案 B**（`opt-level=3` + 32KB 零分配热路径 + `ring`） | **4.92 ms** | **1.52 ms** | **357.4 MB/s** | **363.8 MB/s** |
 
 ---
 
-## 4. 与主项目的隔离规范 & 上游同步
+## 5. 上游隔离与同步规范
 
-1. **只改 `custom/`**：不修改根目录的 `cmd/`、`proxy/`、`util/`、`docs/`、`go.mod`、`.gitignore` 等上游文件。
+1. **只改 `custom/`**：不改动根目录的 `cmd/`、`proxy/`、`util/`、`docs/`、`go.mod`、`.gitignore` 等上游文件。
 2. **同步上游仓库**：
    ```powershell
    git remote add upstream https://github.com/anytls/anytls-go.git
@@ -78,9 +120,10 @@ cargo build --release --target x86_64-unknown-linux-musl --manifest-path custom/
 
 ---
 
-## 5. 修改记录（Changelog）
+## 6. 修改记录（Changelog）
 
 | 版本号 | 日期 | 变更内容 | 相关文件 |
 | :--- | :--- | :--- | :--- |
+| `26.12.29C` | 2026-12-29 | 完成 WSL2（Ubuntu-24.04）Linux Rust + `musl-tools` 编译环境搭建与 `ring` 双链接版（glibc 动态 / musl 全静态）验证；实测确认 `socks5h://` 全组合支持；全面完善环境文档与项目文档 | `custom/ENV.md`, `custom/README.md` |
 | `26.12.29B` | 2026-12-29 | 补齐 SOCKS5 `UDP ASSOCIATE (0x03)` 与 sing-box **UDP-over-TCP v2（UoT v2）** 双向代理，通过 Go ↔ Rust 全套 TCP + UDP 互通测试并更新发布产物 | `custom/anytls-rs/src/uot.rs`, `custom/anytls-rs/src/inbound.rs`, `custom/anytls-rs/src/bin/anytls-server.rs`, `custom/anytls-rs/tests/interop.rs` |
 | `26.12.29A` | 2026-12-29 | 初始化 `custom/` 隔离目录与环境文档；完成 `anytls-rs` 纯 Rust 改造、Go ↔ Rust 双向互通测试、热路径优化（`opt-level=3` + 32KB 缓冲 + 无锁读写分离 + `ring-crypto` feature）及双平台 EXE/ELF 编译验证 | `custom/README.md`, `custom/ENV.md`, `custom/hello/`, `custom/anytls-rs/` |
