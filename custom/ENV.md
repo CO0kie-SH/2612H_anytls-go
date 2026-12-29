@@ -12,6 +12,7 @@
 | **WSL2 Rust + C 工具链** | **已完成**（Ubuntu-24.04 内） | WSL `~/.cargo` / `/usr/bin/gcc` / `/usr/bin/musl-gcc` | Linux `rustc 1.101.0`（`gnu` + `musl` 目标）+ `build-essential` + `musl-tools`，专用于编译 Linux `ring` 汇编版（glibc 动态 & musl 全静态） |
 | **Windows Go** | **已完成**（绿色免安装，`go env -w` 已持久化；未加全局 `PATH`） | `D:\0Code2\go1.27.5.windows-amd64` | `go1.27.5 windows/amd64`（兼容主项目 `go 1.24.0`） |
 | **Windows MinGW-w64** | **绿色备用**（未加全局 `PATH`，按需启用） | `D:\0Code2\x86_64-16.2.0-release-win32-seh-ucrt-rt_v14-rev1` | `GCC 16.2.0` / `Binutils 2.47` / `GDB 17.2` / `MinGW-w64 v14` / `x86_64` / `UCRT` / `SEH` / `win32` 线程 |
+| **GitHub CLI (`gh`)** | **已完成**（免安装版，已授权 `CO0kie-SH`） | `D:\0Code2\gh_2.108.0_windows_amd64\bin\gh.exe` | `gh 2.108.0`（用于一键创建 GitHub Releases 并上传二进制产物） |
 | **仓库局部 Git 身份** | **已完成**（仅当前仓库，未设 `--global`） | `.git/config` | `user.name = mhw77` / `user.email = maohongwei001@163.com` |
 
 ---
@@ -74,24 +75,24 @@ $env:PATH = "D:\0Code2\x86_64-16.2.0-release-win32-seh-ucrt-rt_v14-rev1\bin;$env
 
 ## 5. 全平台编译命令速查
 
-### 5.1 原版 Go（PowerShell，仓库根目录，按 `.goreleaser.yaml` 参数）
+### 5.1 本地化 Go 单可执行文件（PowerShell，仓库根目录，按 `.goreleaser.yaml` 参数）
 
 ```powershell
 $env:PATH = "D:\0Code2\go1.27.5.windows-amd64\bin;$env:PATH"
 $env:CGO_ENABLED = "0"; $env:GOARCH = "amd64"
 
-# Windows x86_64
+# Windows x86_64 二合一单可执行文件（anytls client / server / version）
 $env:GOOS = "windows"
-go build -trimpath -buildvcs=false -ldflags="-s -w" -o custom/releases/go/anytls-client-windows-amd64.exe ./cmd/client
-go build -trimpath -buildvcs=false -ldflags="-s -w" -o custom/releases/go/anytls-server-windows-amd64.exe ./cmd/server
+go build -trimpath -buildvcs=false -ldflags="-s -w" -o custom/releases/go/anytls-go-windows-amd64.exe ./custom/cmd/anytls
 
-# Linux x86_64
+# Linux x86_64 二合一单可执行文件
 $env:GOOS = "linux"
-go build -trimpath -buildvcs=false -ldflags="-s -w" -o custom/releases/go/anytls-client-linux-amd64.elf ./cmd/client
-go build -trimpath -buildvcs=false -ldflags="-s -w" -o custom/releases/go/anytls-server-linux-amd64.elf ./cmd/server
+go build -trimpath -buildvcs=false -ldflags="-s -w" -o custom/releases/go/anytls-go-linux-amd64.elf ./custom/cmd/anytls
 ```
 
-### 5.2 Rust 版 —— Windows 本机编译（PowerShell，仓库根目录）
+### 5.2 Rust 单可执行文件 —— Windows 本机编译（PowerShell，仓库根目录）
+
+产物统一输出为 `anytls` / `anytls.exe`（通过子命令 `client` / `server` / `version` 切换）：
 
 ```powershell
 # 方案 A：纯 Rust 优化版（Windows .exe）
@@ -105,7 +106,7 @@ $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "rust-lld"
 cargo build --release --target x86_64-unknown-linux-musl --manifest-path custom/anytls-rs/Cargo.toml
 ```
 
-### 5.3 Rust 版 —— WSL2 编译 Linux `ring` 硬件汇编版（WSL Bash）
+### 5.3 Rust 单可执行文件 —— WSL2 编译 Linux `ring` 硬件汇编版（WSL Bash）
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"

@@ -16,12 +16,8 @@ name = "anytls_rs"
 path = "src/lib.rs"
 
 [[bin]]
-name = "anytls-client"
-path = "src/bin/anytls-client.rs"
-
-[[bin]]
-name = "anytls-server"
-path = "src/bin/anytls-server.rs"
+name = "anytls"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

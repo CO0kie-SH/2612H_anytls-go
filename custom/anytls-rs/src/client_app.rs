@@ -3,71 +3,48 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::Args;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
 use url::Url;
 
-use anytls_rs::PROGRAM_VERSION_NAME;
-use anytls_rs::inbound::handle_tcp_inbound;
-use anytls_rs::padding::SharedPadding;
-use anytls_rs::session::{BoxedStream, Client, DialOutFn};
-use anytls_rs::tls::{build_client_config, make_server_name};
-use anytls_rs::util::sha256_password;
+use crate::PROGRAM_VERSION_NAME;
+use crate::inbound::handle_tcp_inbound;
+use crate::padding::SharedPadding;
+use crate::session::{BoxedStream, Client, DialOutFn};
+use crate::tls::{build_client_config, make_server_name};
+use crate::util::sha256_password;
 
-#[derive(Parser, Debug)]
-#[command(name = "anytls-client", version = "0.0.13", about = "AnyTLS Rust client")]
-struct Args {
+#[derive(Args, Debug)]
+pub struct ClientArgs {
     /// Local SOCKS5/HTTP listen address
     #[arg(short = 'l', default_value = "127.0.0.1:1080")]
-    listen: String,
+    pub listen: String,
 
     /// Server address (host:port) or anytls:// link
     #[arg(short = 's', default_value = "")]
-    server: String,
+    pub server: String,
 
     /// Server Name Indication
     #[arg(long = "sni", default_value = "")]
-    sni: String,
+    pub sni: String,
 
     /// Password
     #[arg(short = 'p', default_value = "")]
-    password: String,
+    pub password: String,
 
     /// Reserved min idle session
     #[arg(short = 'm', default_value_t = 5)]
-    min_idle_session: usize,
+    pub min_idle_session: usize,
 
     /// Disable client session reuse
     #[arg(long = "dr", default_value_t = false)]
-    disable_reuse: bool,
+    pub disable_reuse: bool,
 }
 
-/// Allow Go-style single-dash multi-letter flags (-sni, -dr) alongside --sni, --dr.
-fn normalize_args() -> Vec<String> {
-    std::env::args()
-        .map(|arg| match arg.as_str() {
-            "-sni" => "--sni".to_string(),
-            "-dr" => "--dr".to_string(),
-            _ if arg.starts_with("-sni=") => format!("--{}", &arg[1..]),
-            _ => arg,
-        })
-        .collect()
-}
-
-fn init_logging() {
-    let level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
-    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut args = Args::parse_from(normalize_args());
-
+pub async fn run(mut args: ClientArgs) -> Result<()> {
     if let Ok(parsed) = Url::parse(&args.server) {
         if parsed.scheme() == "anytls" {
             let host = parsed.host_str().unwrap_or("");
@@ -100,8 +77,6 @@ async fn main() -> Result<()> {
     if args.server.rsplit_once(':').is_none() {
         bail!("error server address (missing port): {}", args.server);
     }
-
-    init_logging();
 
     let password_sha256 = sha256_password(&args.password);
     info!("[Client] {}", PROGRAM_VERSION_NAME);

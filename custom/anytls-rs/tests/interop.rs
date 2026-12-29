@@ -201,20 +201,57 @@ async fn http_connect_echo(proxy_addr: &str, target: SocketAddr, payload: &[u8])
     assert_eq!(echoed, payload);
 }
 
-fn rust_client_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_anytls-client"))
+async fn socks5_domain_echo(proxy_addr: &str, domain: &str, port: u16, payload: &[u8]) {
+    let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+    s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    s.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x00], "socks5h auth failed");
+
+    // CONNECT with ATYP=0x03 (domain name -> remote DNS, identical to socks5h://)
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, domain.len() as u8];
+    req.extend_from_slice(domain.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).await.unwrap();
+
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[0], 0x05);
+    assert_eq!(head[1], 0x00, "socks5h connect failed: {:?}", head);
+    match head[3] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            s.read_exact(&mut rest).await.unwrap();
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            s.read_exact(&mut rest).await.unwrap();
+        }
+        0x03 => {
+            let len = s.read_u8().await.unwrap() as usize;
+            let mut rest = vec![0u8; len + 2];
+            s.read_exact(&mut rest).await.unwrap();
+        }
+        other => panic!("unexpected atyp {other}"),
+    }
+
+    s.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    s.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(echoed, payload);
 }
 
-fn rust_server_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_anytls-server"))
+fn rust_unified_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_anytls"))
 }
 
-fn go_releases_dir() -> PathBuf {
+fn go_unified_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join("releases")
         .join("go")
+        .join("anytls-go-windows-amd64.exe")
 }
 
 async fn run_pair_test(
@@ -234,7 +271,7 @@ async fn run_pair_test(
     let _server = ChildGuard(
         Command::new(&server_bin)
             .env("LOG_LEVEL", "debug")
-            .args(["-l", &server_addr, "-p", password])
+            .args(["server", "-l", &server_addr, "-p", password])
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
@@ -248,9 +285,9 @@ async fn run_pair_test(
         .env("CLIENT_DEBUG_SESSION_POOL", "1");
     if use_uri {
         let uri = format!("anytls://{password}@{server_addr}?sni=example.com");
-        client_cmd.args(["-l", &client_addr, "-s", &uri]);
+        client_cmd.args(["client", "-l", &client_addr, "-s", &uri]);
     } else {
-        client_cmd.args(["-l", &client_addr, "-s", &server_addr, "-p", password]);
+        client_cmd.args(["client", "-l", &client_addr, "-s", &server_addr, "-p", password]);
     }
     let _client = ChildGuard(
         client_cmd
@@ -296,25 +333,43 @@ async fn run_pair_test(
     )
     .await
     .expect("step 4 (UDP) timed out");
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    println!("[PASS] {label} (SOCKS5 TCP + 16KB + HTTP CONNECT + SOCKS5 UDP UoT v2 + session reuse)");
+    // 5. Fifth stream via SOCKS5h ATYP=0x03 domain ("localhost") -> remote DNS resolution
+    println!("[{label}] step 5: socks5h domain (ATYP=0x03) stream 5");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        socks5_domain_echo(&client_addr, "localhost", echo_addr.port(), b"hello-socks5h-remote-dns"),
+    )
+    .await
+    .expect("step 5 (socks5h) timed out");
+
+    println!("[PASS] {label} (SOCKS5 TCP + 16KB + HTTP CONNECT + UDP UoT v2 + SOCKS5h + session reuse)");
 }
 
 #[tokio::test]
 async fn interop_rust_client_and_rust_server() {
-    run_pair_test("Rust Client <-> Rust Server (URI)", rust_server_bin(), rust_client_bin(), true).await;
+    let rs = rust_unified_bin();
+    run_pair_test("Rust <-> Rust (unified URI)", rs.clone(), rs, true).await;
 }
 
 #[tokio::test]
 async fn interop_rust_client_and_go_server() {
-    let go_server = go_releases_dir().join("anytls-server-windows-amd64.exe");
-    assert!(go_server.exists(), "missing Go server binary: {:?}", go_server);
-    run_pair_test("Rust Client <-> Go Server", go_server, rust_client_bin(), false).await;
+    let go = go_unified_bin();
+    assert!(go.exists(), "missing Go unified binary: {:?}", go);
+    run_pair_test("Rust Client <-> Go Server (unified)", go, rust_unified_bin(), false).await;
 }
 
 #[tokio::test]
 async fn interop_go_client_and_rust_server() {
-    let go_client = go_releases_dir().join("anytls-client-windows-amd64.exe");
-    assert!(go_client.exists(), "missing Go client binary: {:?}", go_client);
-    run_pair_test("Go Client <-> Rust Server", rust_server_bin(), go_client, false).await;
+    let go = go_unified_bin();
+    assert!(go.exists(), "missing Go unified binary: {:?}", go);
+    run_pair_test("Go Client <-> Rust Server (unified)", rust_unified_bin(), go, false).await;
+}
+
+#[tokio::test]
+async fn interop_go_client_and_go_server() {
+    let go = go_unified_bin();
+    assert!(go.exists(), "missing Go unified binary: {:?}", go);
+    run_pair_test("Go <-> Go (unified)", go.clone(), go, true).await;
 }

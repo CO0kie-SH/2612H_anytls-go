@@ -2,51 +2,34 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::Args;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info};
-use tracing_subscriber::EnvFilter;
 
-use anytls_rs::PROGRAM_VERSION_NAME;
-use anytls_rs::padding::SharedPadding;
-use anytls_rs::session::{AnyTlsStream, BoxedStream, OnNewStreamFn, Session};
-use anytls_rs::socksaddr::SocksAddr;
-use anytls_rs::tls::build_server_config;
-use anytls_rs::uot::{UotRequest, encode_uot_packet, read_uot_packet};
-use anytls_rs::util::sha256_password;
+use crate::PROGRAM_VERSION_NAME;
+use crate::inbound::relay_bidirectional;
+use crate::padding::SharedPadding;
+use crate::session::{AnyTlsStream, BoxedStream, OnNewStreamFn, Session};
+use crate::socksaddr::SocksAddr;
+use crate::tls::build_server_config;
+use crate::uot::{UotRequest, encode_uot_packet, read_uot_packet};
+use crate::util::sha256_password;
 
-#[derive(Parser, Debug)]
-#[command(name = "anytls-server", version = "0.0.13", about = "AnyTLS Rust server")]
-struct Args {
+#[derive(Args, Debug)]
+pub struct ServerArgs {
     /// Server listen address
     #[arg(short = 'l', default_value = "0.0.0.0:8443")]
-    listen: String,
+    pub listen: String,
 
     /// Password
     #[arg(short = 'p', default_value = "")]
-    password: String,
+    pub password: String,
 
     /// Optional custom padding-scheme file path
     #[arg(long = "padding-scheme", default_value = "")]
-    padding_scheme: String,
-}
-
-fn normalize_args() -> Vec<String> {
-    std::env::args()
-        .map(|arg| match arg.as_str() {
-            "-padding-scheme" => "--padding-scheme".to_string(),
-            _ if arg.starts_with("-padding-scheme=") => format!("--{}", &arg[1..]),
-            _ => arg,
-        })
-        .collect()
-}
-
-fn init_logging() {
-    let level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
-    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    pub padding_scheme: String,
 }
 
 async fn handle_server_stream(mut stream: AnyTlsStream) {
@@ -84,7 +67,7 @@ async fn handle_server_stream(mut stream: AnyTlsStream) {
         return;
     }
 
-    anytls_rs::inbound::relay_bidirectional(outbound, stream).await;
+    relay_bidirectional(outbound, stream).await;
 }
 
 async fn resolve_udp_target(addr: &SocksAddr) -> Option<SocketAddr> {
@@ -92,7 +75,6 @@ async fn resolve_udp_target(addr: &SocksAddr) -> Option<SocketAddr> {
         SocksAddr::Ip(sa) => Some(*sa),
         SocksAddr::Domain(host, port) => {
             let mut addrs = tokio::net::lookup_host((host.as_str(), *port)).await.ok()?;
-            // Prefer IPv4 to match our bound 0.0.0.0:0 UDP socket
             let mut first = None;
             for sa in &mut addrs {
                 if sa.is_ipv4() {
@@ -138,7 +120,6 @@ async fn proxy_outbound_uot(mut stream: AnyTlsStream) {
     let udp_recv = udp;
     let req_for_read = request.clone();
 
-    // UoT v2 stream -> outbound UDP
     let t2u = async {
         loop {
             let (dest, payload) = match read_uot_packet(&mut pr, &req_for_read).await {
@@ -151,7 +132,6 @@ async fn proxy_outbound_uot(mut stream: AnyTlsStream) {
         }
     };
 
-    // outbound UDP -> UoT v2 stream
     let u2t = async {
         let mut buf = vec![0u8; 65535];
         let mut wire = Vec::with_capacity(2048);
@@ -194,7 +174,6 @@ async fn handle_tls_connection(
         }
     };
 
-    // Auth packet: sha256(password) [32B] + padding0_len [2B BE] + padding0
     let mut hash_buf = [0u8; 32];
     if tls_stream.read_exact(&mut hash_buf).await.is_err() || hash_buf != password_sha256 {
         debug!("fallback (auth failed): {peer_addr}");
@@ -229,20 +208,19 @@ async fn handle_tls_connection(
     session.close().await;
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse_from(normalize_args());
-
+pub async fn run(args: ServerArgs) -> Result<()> {
     if args.password.is_empty() {
         bail!("please set -p password");
     }
 
-    init_logging();
-
     let padding = SharedPadding::new_default();
     if !args.padding_scheme.is_empty() {
-        let bytes = std::fs::read(&args.padding_scheme)
-            .with_context(|| format!("failed to read padding-scheme file: {}", args.padding_scheme))?;
+        let bytes = std::fs::read(&args.padding_scheme).with_context(|| {
+            format!(
+                "failed to read padding-scheme file: {}",
+                args.padding_scheme
+            )
+        })?;
         if padding.update(bytes) {
             info!("loaded padding scheme file: {}", args.padding_scheme);
         } else {
@@ -254,12 +232,12 @@ async fn main() -> Result<()> {
     info!("[Server] {}", PROGRAM_VERSION_NAME);
     info!("[Server] Listening TCP {}", args.listen);
 
+    let tls_config = build_server_config("")?;
+    let acceptor = TlsAcceptor::from(tls_config);
+
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("listen server tcp: {}", args.listen))?;
-
-    let tls_config = build_server_config("")?;
-    let acceptor = TlsAcceptor::from(tls_config);
 
     loop {
         match listener.accept().await {
